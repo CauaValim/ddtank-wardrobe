@@ -1,11 +1,13 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useNavigate, useParams } from "react-router-dom";
-import { ArrowLeft, Download, History, Plus, Save, Send, ShieldCheck, Ticket, Trash2 } from "lucide-react";
+import { ArrowLeft, Download, Eye, History, Plus, Save, Send, ShieldCheck, Ticket, Trash2 } from "lucide-react";
 import { toast } from "sonner";
 import { supabase } from "@/integrations/supabase/client";
 import type { Json, Tables } from "@/integrations/supabase/types";
 import { useAuth } from "@/hooks/useAuth";
 import { useEventItemLookup } from "@/hooks/useEventItemLookup";
+import { useWorkbookPreview } from "@/hooks/useWorkbookPreview";
+import { WorkbookPreviewDialog } from "@/components/events/WorkbookPreviewDialog";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
@@ -148,6 +150,7 @@ function CodeEditor({ id }: { id: string }) {
   const [busy, setBusy] = useState<string | null>(null);
   const [issues, setIssues] = useState<ValidationIssue[] | null>(null);
   const [collapsed, setCollapsed] = useState<Set<string>>(() => new Set());
+  const preview = useWorkbookPreview();
   const doc = row ? asEventDocument(row, sections) : null;
   const { idStatus, getImage, ensure } = useEventItemLookup(doc);
   /** Cópia deste computador com alterações que não chegaram ao servidor (queda de internet ou energia). */
@@ -275,6 +278,17 @@ function CodeEditor({ id }: { id: string }) {
     if (await save({ status: "enviada" })) toast.success("Solicitação enviada para a equipe");
   };
 
+  const showPreview = async () => {
+    const { found, lookup } = await check();
+    const errors = found.filter((i) => i.level === "error").length;
+    preview.show(row.title, async () => {
+      const template = await loadTemplate(codesManifest);
+      return exportDocument(template, codesManifest, doc, {
+        loadImage: (item: EventItem) => loadImageForWorkbook(item.imageUrl || (lookup.get(item.id.trim())?.imageUrl ?? "")),
+      });
+    }, errors ? [`${errors} erro(s) de verificação: corrija antes de exportar`] : []);
+  };
+
   const exportXlsx = async () => {
     setBusy("export");
     try {
@@ -314,6 +328,7 @@ function CodeEditor({ id }: { id: string }) {
 
   return (
     <div className="mx-auto w-full max-w-5xl space-y-4 p-6">
+      <WorkbookPreviewDialog {...preview.state} onOpenChange={preview.setOpen} onDownload={manager ? preview.download : undefined} />
       <div className="flex flex-wrap items-center gap-2">
         <Button variant="ghost" size="sm" title="Voltar à lista" onClick={() => (!dirty || confirm("Sair sem salvar?")) && navigate("/codigos")}><ArrowLeft className="h-4 w-4" /></Button>
         <Input className="max-w-md text-lg font-semibold" value={row.title} disabled={!editable} onChange={(e) => patchRow({ title: e.target.value })} />
@@ -322,6 +337,7 @@ function CodeEditor({ id }: { id: string }) {
         <Button variant="outline" className="gap-1" onClick={check}><ShieldCheck className="h-4 w-4" /> Verificar</Button>
         {editable && <Button variant="outline" className="gap-1" disabled={!dirty || busy !== null} onClick={async () => (await save()) && toast.success("Salvo")}><Save className="h-4 w-4" /> Salvar</Button>}
         {mine && row.status === "rascunho" && <Button className="gap-1" disabled={busy !== null} onClick={submit}><Send className="h-4 w-4" /> Enviar para a equipe</Button>}
+        {manager && <Button variant="outline" className="gap-1" disabled={busy !== null} onClick={showPreview} title="Ver as abas como vão sair no Excel"><Eye className="h-4 w-4" /> Pré-visualizar</Button>}
         {manager && <Button className="gap-1" disabled={busy !== null} onClick={exportXlsx}><Download className="h-4 w-4" /> {busy === "export" ? "Exportando..." : "Exportar .xlsx"}</Button>}
         {(manager || (mine && row.status === "rascunho")) && <Button variant="ghost" size="icon" title="Excluir" onClick={remove}><Trash2 className="h-4 w-4" /></Button>}
       </div>

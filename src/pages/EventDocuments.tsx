@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate, useParams } from "react-router-dom";
-import { ArrowLeft, ChevronsDownUp, ChevronsUpDown, Copy, Download, FileText, FileUp, History, Plus, Save, ShieldCheck, Trash2 } from "lucide-react";
+import { ArrowLeft, ChevronsDownUp, ChevronsUpDown, Copy, Download, Eye, FileText, FileUp, History, Plus, Save, ShieldCheck, Trash2 } from "lucide-react";
 import { toast } from "sonner";
 import { supabase } from "@/integrations/supabase/client";
 import { useEventItemLookup } from "@/hooks/useEventItemLookup";
@@ -33,6 +33,8 @@ import { canonicalizeDocument } from "@/lib/eventTemplate/canonicalDoc";
 import { backupDiffers, deleteBackup, documentContent, readBackup, writeBackup, type DocumentBackup } from "@/lib/eventTemplate/localBackup";
 import { saveSiteBackup, type SiteBackup } from "@/lib/eventTemplate/siteBackup";
 import { BackupsDialog } from "@/components/events/BackupsDialog";
+import { WorkbookPreviewDialog } from "@/components/events/WorkbookPreviewDialog";
+import { useWorkbookPreview } from "@/hooks/useWorkbookPreview";
 import { loadTemplate } from "@/lib/eventTemplate/templateSource";
 import { downloadBlob, loadImageForWorkbook } from "@/lib/eventTemplate/browserImages";
 import { validateEventDocument, type ValidationIssue } from "@/lib/eventTemplate/validate";
@@ -63,13 +65,8 @@ async function fetchDoc(id: string): Promise<EventDocument> {
   return fromRow(data as Row).doc;
 }
 
-async function runExport(doc: EventDocument, lookup: ItemLookup, rules?: Map<string, ItemRule>): Promise<ValidationIssue[]> {
-  const issues = [...validateEventDocument(doc, manifest, validationOptions(lookup)), ...(rules ? ruleIssues(doc, rules) : [])];
-  const errors = issues.filter((i) => i.level === "error");
-  if (errors.length > 0) {
-    toast.error(`Corrija ${errors.length} erro(s) antes de exportar`);
-    return issues;
-  }
+/** Planilha no modelo oficial, igual à exportação (usada também pela pré-visualização). */
+async function buildWorkbook(doc: EventDocument, lookup: ItemLookup) {
   // IDs padronizados: armas no nível +0 e a bolinha de EXP sempre 1120218.
   const canonical = await canonicalizeDocument(doc);
   const newIds = collectItemIds(canonical.doc).filter((id) => !lookup.has(id));
@@ -79,6 +76,29 @@ async function runExport(doc: EventDocument, lookup: ItemLookup, rules?: Map<str
     loadImage: (item: EventItem) => loadImageForWorkbook(item.imageUrl || (lookup.get(item.id.trim())?.imageUrl ?? "")),
     loadRequests: () => loadTemplate(requestsManifest),
   });
+  return { result, canonical };
+}
+
+/** Avisa na pré-visualização quando a exportação seria bloqueada pela validação. */
+function previewNotes(doc: EventDocument, lookup: ItemLookup, rules?: Map<string, ItemRule>): string[] {
+  const issues = [...validateEventDocument(doc, manifest, validationOptions(lookup)), ...(rules ? ruleIssues(doc, rules) : [])];
+  const errors = issues.filter((i) => i.level === "error").length;
+  return errors ? [`${errors} erro(s) de validação: corrija antes de exportar`] : [];
+}
+
+async function previewWorkbook(doc: EventDocument, lookup: ItemLookup, rules?: Map<string, ItemRule>) {
+  const { result } = await buildWorkbook(doc, lookup);
+  return { ...result, warnings: [...previewNotes(doc, lookup, rules), ...result.warnings] };
+}
+
+async function runExport(doc: EventDocument, lookup: ItemLookup, rules?: Map<string, ItemRule>): Promise<ValidationIssue[]> {
+  const issues = [...validateEventDocument(doc, manifest, validationOptions(lookup)), ...(rules ? ruleIssues(doc, rules) : [])];
+  const errors = issues.filter((i) => i.level === "error");
+  if (errors.length > 0) {
+    toast.error(`Corrija ${errors.length} erro(s) antes de exportar`);
+    return issues;
+  }
+  const { result, canonical } = await buildWorkbook(doc, lookup);
   downloadBlob(result.data, result.fileName);
   if (result.warnings.length > 0) toast.warning(`Exportado com ${result.warnings.length} aviso(s): ${result.warnings.slice(0, 2).join("; ")}`);
   else toast.success(`Documento exportado no modelo oficial${canonical.changed ? ` (${canonical.changed} ID(s) padronizados: armas na +0 e Exp.Pedra Mágica em 1120218)` : ""}`);
@@ -109,6 +129,7 @@ function DocList({ group }: { group: ServerGroup }) {
   const [docs, setDocs] = useState<ListRow[]>([]);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState<string | null>(null);
+  const preview = useWorkbookPreview();
   const importRef = useRef<HTMLInputElement>(null);
   const info = SERVER_GROUPS[group];
 
@@ -222,12 +243,24 @@ function DocList({ group }: { group: ServerGroup }) {
         >
           <Download className="h-4 w-4" />
         </Button>
+        <Button
+          size="icon"
+          variant="ghost"
+          title="Pré-visualizar a planilha"
+          onClick={() => preview.show(d.title, async () => {
+            const doc = await fetchDoc(d.id);
+            return previewWorkbook(doc, await lookupItems(collectItemIds(doc)));
+          })}
+        >
+          <Eye className="h-4 w-4" />
+        </Button>
         <Button size="icon" variant="ghost" title="Excluir" onClick={() => remove(d)}><Trash2 className="h-4 w-4" /></Button>
       </Card>
     ));
 
   return (
     <div className="mx-auto w-full max-w-5xl space-y-4 p-6">
+      <WorkbookPreviewDialog {...preview.state} onOpenChange={preview.setOpen} onDownload={preview.download} />
       <div className="flex flex-wrap items-center gap-2">
         <Button variant="ghost" size="sm" title="Voltar ao painel" onClick={() => navigate("/")}><ArrowLeft className="h-4 w-4" /></Button>
         <h1 className="text-xl font-bold">Criação de Eventos</h1>
@@ -304,6 +337,7 @@ function Editor({ id }: { id: string }) {
   const [dirty, setDirty] = useState(false);
   const [saving, setSaving] = useState(false);
   const [exporting, setExporting] = useState(false);
+  const preview = useWorkbookPreview();
   const [issues, setIssues] = useState<ValidationIssue[] | null>(null);
   const [collapsed, setCollapsed] = useState<Set<string>>(() => new Set());
 
@@ -499,6 +533,18 @@ function Editor({ id }: { id: string }) {
         >
           <Download className="h-4 w-4" /> {exporting ? "Gerando..." : "Exportar .xlsx"}
         </Button>
+        <Button
+          variant="outline"
+          className="gap-1"
+          title="Ver as abas como vão sair no Excel"
+          onClick={async () => {
+            const lookup = await ensure(doc).catch(() => null);
+            if (lookup) preview.show(doc.title, () => previewWorkbook(doc, lookup, rulesByItem));
+            else toast.error("Falha ao verificar os IDs no painel");
+          }}
+        >
+          <Eye className="h-4 w-4" /> Pré-visualizar
+        </Button>
         <Button className="gap-1" onClick={save} disabled={saving || !dirty}><Save className="h-4 w-4" /> {saving ? "Salvando..." : "Salvar"}</Button>
         <span className="w-full text-right text-[11px] text-muted-foreground" title="Backup automático a cada 1 minuto">
           {dirty
@@ -511,6 +557,7 @@ function Editor({ id }: { id: string }) {
         </span>
       </div>
 
+      <WorkbookPreviewDialog {...preview.state} onOpenChange={preview.setOpen} onDownload={preview.download} />
       <BackupsDialog documentId={doc.id} open={backupsOpen} onOpenChange={setBackupsOpen} onRestore={restoreSiteBackup} />
 
       {recovery && (
